@@ -1,0 +1,6 @@
+{
+  "name": "سلامة ورشتي | Salama Warshati",
+  "description": "Digital site-safety management app for construction contractors, ports, and industrial sites in Algeria.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

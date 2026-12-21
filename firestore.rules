@@ -1,0 +1,1958 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Shared Primitives ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function hasAuthEmail() {
+      return request.auth.token.email is string &&
+        request.auth.token.email.size() >= 5 &&
+        request.auth.token.email.size() <= 160;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(val) {
+      return val is string &&
+        val.size() >= 5 &&
+        val.size() <= 160 &&
+        val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidRole(val) {
+      return val in ['manager', 'supervisor', 'viewer'];
+    }
+
+    function isValidSiteIds(listVal) {
+      return listVal is list &&
+        listVal.size() <= 50 &&
+        (listVal.size() == 0 || (listVal[0] is string && isValidId(listVal[0])));
+    }
+
+    function isValidDateISO(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidDateTimeISO(val) {
+      return val is string &&
+        val.size() >= 16 &&
+        val.size() <= 40 &&
+        val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,3})?)?(Z|[+-]\\d{2}:\\d{2})?$');
+    }
+
+    function isValidUsername(val) {
+      return val is string &&
+        val.size() >= 3 &&
+        val.size() <= 40 &&
+        val.matches('^[a-z0-9]+(\\.[a-z0-9]+)*$');
+    }
+
+    function isSyntheticEmailFormat(val) {
+      return val is string &&
+        val.size() >= 10 &&
+        val.size() <= 160 &&
+        val.lower().matches('^[a-z0-9.]+@[a-zA-Z0-9_\\-]+\\.salama\\.local$');
+    }
+
+    function isSyntheticEmailForOrg(val, orgId) {
+      return isSyntheticEmailFormat(val) &&
+        (
+          val.lower().split('@')[1] == orgId.lower().replace('_', '-') + '.salama.local' ||
+          val.lower().split('@')[1] == orgId.lower() + '.salama.local'
+        );
+    }
+
+    function memberPath(orgId, uid) {
+      return /databases/$(database)/documents/organizations/$(orgId)/members/$(uid);
+    }
+
+    function getMemberData(orgId) {
+      return get(memberPath(orgId, request.auth.uid)).data;
+    }
+
+    function isActiveOrgMember(orgId) {
+      return exists(memberPath(orgId, request.auth.uid)) &&
+        getMemberData(orgId).status == 'active' &&
+        getMemberData(orgId).organizationId == orgId;
+    }
+
+    function isManagedSupervisorUser(orgId) {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        isSyntheticEmailForOrg(request.auth.token.email, orgId) &&
+        exists(memberPath(orgId, request.auth.uid)) &&
+        getMemberData(orgId).accountType == 'supervisor_managed' &&
+        getMemberData(orgId).role == 'supervisor' &&
+        getMemberData(orgId).status == 'active' &&
+        getMemberData(orgId).organizationId == orgId &&
+        getMemberData(orgId).email == request.auth.token.email.lower();
+    }
+
+    function isAuthorizedForOrg(orgId) {
+      return (isVerifiedUser() && isActiveOrgMember(orgId)) || isManagedSupervisorUser(orgId);
+    }
+
+    function isOrgManager(orgId) {
+      return isVerifiedUser() && isActiveOrgMember(orgId) && getMemberData(orgId).role == 'manager';
+    }
+
+    function isOrgSupervisor(orgId) {
+      return (isVerifiedUser() && isActiveOrgMember(orgId) && getMemberData(orgId).role == 'supervisor') ||
+        isManagedSupervisorUser(orgId);
+    }
+
+    function isOrgViewer(orgId) {
+      return isVerifiedUser() && isActiveOrgMember(orgId) && getMemberData(orgId).role == 'viewer';
+    }
+
+    function canAccessSite(orgId, siteId) {
+      return isOrgManager(orgId) ||
+        isOrgViewer(orgId) ||
+        (isOrgSupervisor(orgId) && siteId in getMemberData(orgId).siteIds);
+    }
+
+    function canWriteSite(orgId, siteId) {
+      return isOrgManager(orgId) ||
+        (isOrgSupervisor(orgId) && siteId in getMemberData(orgId).siteIds);
+    }
+
+    function isTemplateVisibleToSupervisor(tplData, orgId) {
+      return !('siteScope' in tplData) ||
+        '__all__' in tplData.siteScope ||
+        tplData.siteScope.hasAny(getMemberData(orgId).siteIds);
+    }
+
+    function canSupervisorAccessAction(orgId, actionData) {
+      return isOrgSupervisor(orgId) &&
+        actionData.siteId in getMemberData(orgId).siteIds &&
+        (
+          actionData.createdBy == request.auth.uid ||
+          ('assigneeUid' in actionData && actionData.assigneeUid == request.auth.uid)
+        );
+    }
+
+    function isInviteUnexpired(inviteData) {
+      return inviteData.createdAt is timestamp &&
+        request.time < inviteData.createdAt + duration.value(14, 'd');
+    }
+
+    // ---------- Validation Blueprints (M1) ----------
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'organizationId', 'role', 'locale', 'theme', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'organizationId', 'role', 'locale', 'theme', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == uid && isValidId(data.uid) &&
+        isValidEmail(data.email) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100 &&
+        data.organizationId is string && isValidId(data.organizationId) &&
+        isValidRole(data.role) &&
+        data.locale in ['ar', 'fr'] &&
+        data.theme in ['light', 'dark'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidOrganization(data, orgId) {
+      return data.keys().hasAll(['id', 'name', 'employerNumber', 'wilaya', 'ownerUid', 'seedSitesLoaded', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'employerNumber', 'wilaya', 'ownerUid', 'seedSitesLoaded', 'seedTemplatesLoaded', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == orgId && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.employerNumber is string && data.employerNumber.size() >= 2 && data.employerNumber.size() <= 40 &&
+        data.wilaya is string && data.wilaya.size() >= 2 && data.wilaya.size() <= 80 &&
+        data.ownerUid is string && isValidId(data.ownerUid) &&
+        data.seedSitesLoaded is bool &&
+        (!('seedTemplatesLoaded' in data) || data.seedTemplatesLoaded is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidMember(data, orgId, memberUid) {
+      return data.keys().hasAll(['uid', 'organizationId', 'email', 'displayName', 'role', 'siteIds', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'organizationId', 'organizationName', 'email', 'displayName', 'role',
+          'siteIds', 'status', 'accountType', 'username', 'firstName', 'lastName',
+          'phone', 'mustChangePassword', 'aliasVersion', 'codeExpiresAt', 'lastLoginAt',
+          'previousMemberUid', 'replacedByUid', 'acceptedInviteId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == memberUid && isValidId(data.uid) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        (!('organizationName' in data) || (data.organizationName is string && data.organizationName.size() >= 2 && data.organizationName.size() <= 120)) &&
+        isValidEmail(data.email) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100 &&
+        isValidRole(data.role) &&
+        isValidSiteIds(data.siteIds) &&
+        data.status in ['active', 'disabled'] &&
+        (!('accountType' in data) || data.accountType in ['standard', 'supervisor_managed']) &&
+        (!('username' in data) || isValidUsername(data.username)) &&
+        (!('firstName' in data) || (data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 50)) &&
+        (!('lastName' in data) || (data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 50)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
+        (!('aliasVersion' in data) || (data.aliasVersion is int && data.aliasVersion >= 1 && data.aliasVersion <= 1000)) &&
+        (!('codeExpiresAt' in data) || data.codeExpiresAt is timestamp) &&
+        (!('lastLoginAt' in data) || data.lastLoginAt is timestamp) &&
+        (!('previousMemberUid' in data) || (data.previousMemberUid is string && isValidId(data.previousMemberUid))) &&
+        (!('replacedByUid' in data) || (data.replacedByUid is string && isValidId(data.replacedByUid))) &&
+        (!('acceptedInviteId' in data) || (data.acceptedInviteId is string && isValidId(data.acceptedInviteId))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidSupervisorDirectory(data, username) {
+      return data.keys().hasAll(['username', 'organizationId', 'authEmail', 'active', 'requiresPasswordChange', 'updatedAt']) &&
+        data.keys().hasOnly(['username', 'organizationId', 'authEmail', 'active', 'requiresPasswordChange', 'codeExpiresAt', 'updatedAt']) &&
+        isValidUsername(username) &&
+        data.username is string && data.username == username &&
+        data.organizationId is string && isValidId(data.organizationId) &&
+        isSyntheticEmailForOrg(data.authEmail, data.organizationId) &&
+        data.active is bool &&
+        data.requiresPasswordChange is bool &&
+        (!('codeExpiresAt' in data) || data.codeExpiresAt is timestamp) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidInvite(data, inviteId) {
+      return data.keys().hasAll(['id', 'organizationId', 'organizationName', 'email', 'role', 'siteIds', 'status', 'invitedByUid', 'invitedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'organizationName', 'email', 'role', 'siteIds', 'status', 'invitedByUid', 'invitedByName', 'acceptedByUid', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == inviteId && isValidId(data.id) &&
+        data.organizationId is string && isValidId(data.organizationId) &&
+        data.organizationName is string && data.organizationName.size() >= 2 && data.organizationName.size() <= 120 &&
+        isValidEmail(data.email) &&
+        isValidRole(data.role) &&
+        isValidSiteIds(data.siteIds) &&
+        data.status in ['pending', 'accepted', 'revoked'] &&
+        data.invitedByUid is string && isValidId(data.invitedByUid) &&
+        data.invitedByName is string && data.invitedByName.size() >= 2 && data.invitedByName.size() <= 100 &&
+        (!('acceptedByUid' in data) || (data.acceptedByUid is string && isValidId(data.acceptedByUid))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidSite(data, orgId, siteId) {
+      return data.keys().hasAll(['id', 'organizationId', 'name', 'type', 'status', 'isExample', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'name', 'type', 'status', 'isExample', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == siteId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.type is string && data.type.size() >= 2 && data.type.size() <= 80 &&
+        data.status in ['active', 'archived'] &&
+        data.isExample is bool &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // ---------- Validation Blueprints (M2) ----------
+    function isValidTemplate(data, orgId, templateId) {
+      return data.keys().hasAll(['id', 'organizationId', 'title', 'description', 'category', 'status', 'isExample', 'sectionCount', 'questionCount', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'title', 'description', 'category', 'status', 'isExample', 'sectionCount', 'questionCount', 'siteIds', 'siteScope', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == templateId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.category is string && data.category.size() <= 80 &&
+        data.status in ['active', 'archived'] &&
+        data.isExample is bool &&
+        data.sectionCount is int && data.sectionCount >= 0 && data.sectionCount <= 100 &&
+        data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 500 &&
+        (!('siteIds' in data) || isValidSiteIds(data.siteIds)) &&
+        (!('siteScope' in data) || (data.siteScope is list && data.siteScope.size() <= 50)) &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidTemplateSection(data, orgId, templateId, sectionId) {
+      return data.keys().hasAll(['id', 'organizationId', 'templateId', 'title', 'order', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'templateId', 'title', 'order', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == sectionId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.templateId is string && data.templateId == templateId && isValidId(data.templateId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.order is int && data.order >= 0 && data.order <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidTemplateQuestion(data, orgId, templateId, questionId) {
+      return data.keys().hasAll(['id', 'organizationId', 'templateId', 'sectionId', 'text', 'type', 'order', 'options', 'photoRequired', 'critical', 'subQuestions', 'isExample', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'templateId', 'sectionId', 'text', 'type', 'order', 'options', 'photoRequired', 'critical', 'subQuestions', 'isExample', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == questionId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.templateId is string && data.templateId == templateId && isValidId(data.templateId) &&
+        data.sectionId is string && isValidId(data.sectionId) &&
+        data.text is string && data.text.size() >= 2 && data.text.size() <= 300 &&
+        data.type in ['yes_no_na', 'short_text', 'number', 'single_choice'] &&
+        data.order is int && data.order >= 0 && data.order <= 1000 &&
+        data.options is list && data.options.size() <= 10 &&
+        (data.options.size() == 0 || (data.options[0] is string && data.options[0].size() <= 100)) &&
+        data.photoRequired is bool &&
+        data.critical is bool &&
+        data.subQuestions is list && data.subQuestions.size() <= 12 &&
+        (data.subQuestions.size() == 0 || (data.subQuestions[0] is map && data.subQuestions[0].keys().hasOnly(['id', 'text', 'trigger']))) &&
+        data.isExample is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidInspection(data, orgId, inspectionId) {
+      return data.keys().hasAll(['id', 'organizationId', 'siteId', 'siteName', 'templateId', 'templateTitle', 'shift', 'supervisorUid', 'supervisorName', 'includedSectionIds', 'totalQuestions', 'answeredCount', 'yesCount', 'noCount', 'naCount', 'scorePercent', 'criticalFailureCount', 'actionsCreatedCount', 'completedAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'siteId', 'siteName', 'templateId', 'templateTitle', 'shift', 'supervisorUid', 'supervisorName', 'includedSectionIds', 'totalQuestions', 'answeredCount', 'yesCount', 'noCount', 'naCount', 'scorePercent', 'criticalFailureCount', 'actionsCreatedCount', 'signaturePhotoId', 'completedAt', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == inspectionId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.siteId is string && isValidId(data.siteId) &&
+        data.siteName is string && data.siteName.size() >= 2 && data.siteName.size() <= 100 &&
+        data.templateId is string && isValidId(data.templateId) &&
+        data.templateTitle is string && data.templateTitle.size() >= 2 && data.templateTitle.size() <= 120 &&
+        data.shift in ['morning', 'evening', 'night'] &&
+        data.supervisorUid is string && data.supervisorUid == request.auth.uid && isValidId(data.supervisorUid) &&
+        data.supervisorName is string && data.supervisorName.size() >= 2 && data.supervisorName.size() <= 100 &&
+        isValidSiteIds(data.includedSectionIds) &&
+        data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 500 &&
+        data.answeredCount is int && data.answeredCount >= 0 && data.answeredCount <= 500 &&
+        data.yesCount is int && data.yesCount >= 0 && data.yesCount <= 500 &&
+        data.noCount is int && data.noCount >= 0 && data.noCount <= 500 &&
+        data.naCount is int && data.naCount >= 0 && data.naCount <= 500 &&
+        data.scorePercent is int && data.scorePercent >= 0 && data.scorePercent <= 100 &&
+        data.criticalFailureCount is int && data.criticalFailureCount >= 0 && data.criticalFailureCount <= 500 &&
+        data.actionsCreatedCount is int && data.actionsCreatedCount >= 0 && data.actionsCreatedCount <= 500 &&
+        (!('signaturePhotoId' in data) || (data.signaturePhotoId is string && isValidId(data.signaturePhotoId))) &&
+        data.completedAt is timestamp &&
+        data.createdAt is timestamp && data.createdAt == request.time &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidInspectionAnswer(data, orgId, inspectionId, answerId) {
+      return data.keys().hasAll(['id', 'organizationId', 'inspectionId', 'questionId', 'sectionId', 'sectionTitle', 'questionText', 'questionType', 'critical', 'isAdHoc', 'value', 'note', 'subAnswers', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'inspectionId', 'questionId', 'sectionId', 'sectionTitle', 'questionText', 'questionType', 'critical', 'isAdHoc', 'value', 'note', 'subAnswers', 'photoId', 'actionId', 'createdAt']) &&
+        data.id is string && data.id == answerId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.inspectionId is string && data.inspectionId == inspectionId && isValidId(data.inspectionId) &&
+        data.questionId is string && isValidId(data.questionId) &&
+        data.sectionId is string && isValidId(data.sectionId) &&
+        data.sectionTitle is string && data.sectionTitle.size() <= 120 &&
+        data.questionText is string && data.questionText.size() >= 2 && data.questionText.size() <= 300 &&
+        data.questionType in ['yes_no_na', 'short_text', 'number', 'single_choice'] &&
+        data.critical is bool &&
+        data.isAdHoc is bool &&
+        data.value is string && data.value.size() <= 500 &&
+        data.note is string && data.note.size() <= 600 &&
+        data.subAnswers is list && data.subAnswers.size() <= 12 &&
+        (data.subAnswers.size() == 0 || (data.subAnswers[0] is map && data.subAnswers[0].keys().hasOnly(['id', 'text', 'value']))) &&
+        (!('photoId' in data) || (data.photoId is string && isValidId(data.photoId))) &&
+        (!('actionId' in data) || (data.actionId is string && isValidId(data.actionId))) &&
+        data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidStoredPhoto(data, orgId, parentType, parentId, photoId) {
+      return data.keys().hasAll(['id', 'organizationId', 'parentType', 'parentId', 'kind', 'dataUrl', 'sizeBytes', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'parentType', 'parentId', 'kind', 'dataUrl', 'sizeBytes', 'createdBy', 'createdAt']) &&
+        data.id is string && data.id == photoId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.parentType == parentType &&
+        data.parentId is string && data.parentId == parentId && isValidId(data.parentId) &&
+        data.kind in ['question', 'signature', 'before', 'after', 'evidence'] &&
+        data.dataUrl is string &&
+        data.dataUrl.size() >= 24 &&
+        data.dataUrl.size() <= 160000 &&
+        (
+          data.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          data.dataUrl[0:22] == 'data:image/png;base64,' ||
+          data.dataUrl[0:23] == 'data:image/webp;base64,'
+        ) &&
+        data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 160000 &&
+        data.createdBy is string && data.createdBy == request.auth.uid && isValidId(data.createdBy) &&
+        data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidAction(data, orgId, actionId) {
+      return data.keys().hasAll(['id', 'organizationId', 'siteId', 'siteName', 'inspectionId', 'questionId', 'title', 'note', 'critical', 'assigneeName', 'dueDate', 'status', 'createdBy', 'createdByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'siteId', 'siteName', 'inspectionId', 'questionId', 'title', 'note', 'critical', 'assigneeUid', 'assigneeName', 'dueDate', 'status', 'beforePhotoId', 'afterPhotoId', 'createdBy', 'createdByName', 'completedAt', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == actionId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.siteId is string && isValidId(data.siteId) &&
+        data.siteName is string && data.siteName.size() >= 2 && data.siteName.size() <= 100 &&
+        data.inspectionId is string && isValidId(data.inspectionId) &&
+        data.questionId is string && isValidId(data.questionId) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 300 &&
+        data.note is string && data.note.size() <= 600 &&
+        data.critical is bool &&
+        (!('assigneeUid' in data) || (data.assigneeUid is string && isValidId(data.assigneeUid))) &&
+        data.assigneeName is string && data.assigneeName.size() <= 120 &&
+        isValidDateISO(data.dueDate) &&
+        data.status in ['open', 'done'] &&
+        (!('beforePhotoId' in data) || (data.beforePhotoId is string && isValidId(data.beforePhotoId))) &&
+        (!('afterPhotoId' in data) || (data.afterPhotoId is string && isValidId(data.afterPhotoId))) &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 100 &&
+        (!('completedAt' in data) || data.completedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidActionComment(data, orgId, actionId, commentId) {
+      return data.keys().hasAll(['id', 'organizationId', 'actionId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'actionId', 'authorUid', 'authorName', 'text', 'createdAt']) &&
+        data.id is string && data.id == commentId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.actionId is string && data.actionId == actionId && isValidId(data.actionId) &&
+        data.authorUid is string && data.authorUid == request.auth.uid && isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 100 &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
+        data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidPhotoIdList(listVal) {
+      return listVal is list && (
+        listVal.size() == 0 ||
+        (listVal.size() == 1 && isValidId(listVal[0])) ||
+        (listVal.size() == 2 && isValidId(listVal[0]) && isValidId(listVal[1])) ||
+        (listVal.size() == 3 && isValidId(listVal[0]) && isValidId(listVal[1]) && isValidId(listVal[2])) ||
+        (listVal.size() == 4 && isValidId(listVal[0]) && isValidId(listVal[1]) && isValidId(listVal[2]) && isValidId(listVal[3]))
+      );
+    }
+
+    // ---------- Validation Blueprints (M3) ----------
+    // Simplified create schema modeled directly on isValidNearMissReport
+    // (no socialSecurityNumber, no policeReport, no updatedAt required on create).
+    function isValidAccidentReportCreate(data, orgId, accidentId) {
+      return data.keys().hasAll([
+          'id', 'organizationId', 'siteId', 'siteName', 'injuredName',
+          'jobTitle', 'occurredAt', 'severity', 'category', 'circumstances',
+          'takenTo', 'thirdParty', 'employerReservations', 'photoIds',
+          'status', 'createdBy', 'createdByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'siteId', 'siteName', 'injuredName',
+          'jobTitle', 'occurredAt', 'severity', 'category', 'circumstances',
+          'takenTo', 'thirdParty', 'employerReservations', 'photoIds',
+          'status', 'createdBy', 'createdByName', 'createdAt'
+        ]) &&
+        data.id is string && data.id == accidentId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.siteId is string && isValidId(data.siteId) &&
+        data.siteName is string && data.siteName.size() >= 2 && data.siteName.size() <= 100 &&
+        data.injuredName is string && data.injuredName.size() >= 2 && data.injuredName.size() <= 120 &&
+        data.jobTitle is string && data.jobTitle.size() <= 100 &&
+        isValidDateTimeISO(data.occurredAt) &&
+        data.severity in ['no_stoppage', 'over_24h', 'death'] &&
+        data.category in ['fall', 'struck_by_object', 'crushing', 'electrical', 'burn', 'cargo_handling', 'other'] &&
+        data.circumstances is string && data.circumstances.size() >= 5 && data.circumstances.size() <= 1500 &&
+        data.takenTo is string && data.takenTo.size() <= 200 &&
+        data.thirdParty is string && data.thirdParty.size() <= 200 &&
+        data.employerReservations is string && data.employerReservations.size() <= 800 &&
+        data.photoIds is list && data.photoIds.size() == 0 &&
+        data.status == 'open' &&
+        data.createdBy is string && data.createdBy == request.auth.uid && isValidId(data.createdBy) &&
+        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 100 &&
+        data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidNearMissReport(data, orgId, nearMissId) {
+      return data.keys().hasAll([
+          'id', 'organizationId', 'siteId', 'siteName', 'shift',
+          'description', 'occurredAt', 'createdBy', 'createdByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'siteId', 'siteName', 'shift',
+          'description', 'occurredAt', 'photoId', 'createdBy', 'createdByName', 'createdAt'
+        ]) &&
+        data.id is string && data.id == nearMissId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.siteId is string && isValidId(data.siteId) &&
+        data.siteName is string && data.siteName.size() >= 2 && data.siteName.size() <= 100 &&
+        data.shift in ['morning', 'evening', 'night'] &&
+        data.description is string && data.description.size() >= 5 && data.description.size() <= 1000 &&
+        isValidDateTimeISO(data.occurredAt) &&
+        (!('photoId' in data) || (data.photoId is string && isValidId(data.photoId))) &&
+        data.createdBy is string && data.createdBy == request.auth.uid && isValidId(data.createdBy) &&
+        data.createdByName is string && data.createdByName.size() >= 2 && data.createdByName.size() <= 100 &&
+        data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    // ---------- Validation Blueprints (M4) ----------
+    function isValidSchedule(data, orgId, scheduleId) {
+      return data.keys().hasAll([
+          'id', 'organizationId', 'siteId', 'siteName', 'templateId',
+          'templateTitle', 'frequency', 'dayOfWeek', 'shift', 'status',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'siteId', 'siteName', 'templateId',
+          'templateTitle', 'frequency', 'dayOfWeek', 'shift', 'status',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == scheduleId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.siteId is string && isValidId(data.siteId) &&
+        data.siteName is string && data.siteName.size() >= 2 && data.siteName.size() <= 100 &&
+        data.templateId is string && isValidId(data.templateId) &&
+        data.templateTitle is string && data.templateTitle.size() >= 2 && data.templateTitle.size() <= 120 &&
+        data.frequency in ['daily', 'weekly'] &&
+        data.dayOfWeek is int && data.dayOfWeek >= 0 && data.dayOfWeek <= 6 &&
+        data.shift in ['morning', 'evening', 'night'] &&
+        data.status in ['active', 'paused'] &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(data, orgId, logId) {
+      return data.keys().hasAll(['id', 'organizationId', 'actorUid', 'actorName', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'actorUid', 'actorName', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt']) &&
+        data.id is string && data.id == logId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.actorUid is string && data.actorUid == request.auth.uid && isValidId(data.actorUid) &&
+        data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 100 &&
+        isValidEmail(data.actorEmail) &&
+        data.action in [
+          'org.created',
+          'site.created',
+          'site.updated',
+          'site.archived',
+          'site.restored',
+          'site.seeded',
+          'member.invited',
+          'member.updated',
+          'member.removed',
+          'invite.revoked',
+          'invite.accepted',
+          'template.created',
+          'template.updated',
+          'template.duplicated',
+          'template.archived',
+          'template.restored',
+          'template.seeded',
+          'inspection.created',
+          'action.updated',
+          'action.completed',
+          'accident.created',
+          'accident.declared',
+          'near_miss.created',
+          'schedule.created',
+          'schedule.updated',
+          'schedule.paused',
+          'schedule.restored',
+          'supervisor.created',
+          'supervisor.updated',
+          'supervisor.disabled',
+          'supervisor.enabled',
+          'supervisor.code_regenerated',
+          'supervisor.password_reset'
+        ] &&
+        data.entityType in ['organization', 'site', 'member', 'invite', 'template', 'inspection', 'action', 'accident', 'nearMiss', 'schedule'] &&
+        data.entityId is string && isValidId(data.entityId) &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240 &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidNotification(data, orgId, notifId) {
+      return data.keys().hasAll([
+          'id', 'organizationId', 'recipientRole', 'type', 'priority',
+          'title', 'message', 'actorUid', 'actorName', 'entityType',
+          'entityId', 'read', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'organizationId', 'recipientRole', 'recipientUid', 'type', 'priority',
+          'title', 'message', 'actorUid', 'actorName', 'siteId', 'siteName',
+          'entityType', 'entityId', 'read', 'readAt', 'readByUid', 'createdAt'
+        ]) &&
+        data.id is string && data.id == notifId && isValidId(data.id) &&
+        data.organizationId is string && data.organizationId == orgId && isValidId(data.organizationId) &&
+        data.recipientRole in ['manager', 'supervisor'] &&
+        (!('recipientUid' in data) || (data.recipientUid is string && isValidId(data.recipientUid))) &&
+        data.type in [
+          'accident.created',
+          'near_miss.created',
+          'inspection.critical_failure',
+          'action.completed',
+          'action.assigned',
+          'supervisor.sites_updated',
+          'supervisor.disabled',
+          'ptw.submitted',
+          'ptw.approved',
+          'ptw.rejected',
+          'ptw.returned',
+          'ptw.activated',
+          'ptw.suspended',
+          'ptw.extension_requested',
+          'ptw.closed'
+        ] &&
+        data.priority in ['normal', 'high'] &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 300 &&
+        data.actorUid is string && isValidId(data.actorUid) &&
+        data.actorName is string && data.actorName.size() >= 2 && data.actorName.size() <= 100 &&
+        (!('siteId' in data) || (data.siteId is string && isValidId(data.siteId))) &&
+        (!('siteName' in data) || (data.siteName is string && data.siteName.size() <= 100)) &&
+        data.entityType in ['inspection', 'action', 'accident', 'nearMiss', 'member', 'permit'] &&
+        data.entityId is string && isValidId(data.entityId) &&
+        data.read is bool &&
+        (!('readAt' in data) || data.readAt is timestamp) &&
+        (!('readByUid' in data) || (data.readByUid is string && isValidId(data.readByUid))) &&
+        data.createdAt is timestamp;
+    }
+
+    // ---------- PTW (Permit to Work) Primitives & Blueprints ----------
+    function ptwDirPath(orgId, uid) {
+      return /databases/$(database)/documents/organizations/$(orgId)/ptwDirectory/$(uid);
+    }
+
+    function ptwSettingsPath(orgId) {
+      return /databases/$(database)/documents/organizations/$(orgId)/ptwSettings/default;
+    }
+
+    function permitPath(orgId, permitId) {
+      return /databases/$(database)/documents/organizations/$(orgId)/permits/$(permitId);
+    }
+
+    function isPtwStr(val, lo, hi) {
+      return val is string && val.size() >= lo && val.size() <= hi;
+    }
+
+    function isPtwInt(val, lo, hi) {
+      return val is int && val >= lo && val <= hi;
+    }
+
+    function isValidPtwRole(role) {
+      return role in ['requester', 'performing_supervisor', 'area_authority', 'hse_officer', 'maintenance_supervisor', 'permit_issuer'];
+    }
+
+    function isValidPtwRoleList(listVal) {
+      return listVal is list && listVal.size() <= 6 && (listVal.size() == 0 || isValidPtwRole(listVal[0]));
+    }
+
+    function isValidPtwCode(val, maxLen) {
+      return isPtwStr(val, 2, maxLen) && val.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidPtwStatus(val) {
+      return val in ['draft', 'submitted', 'under_review', 'approved', 'active', 'suspended', 'rejected', 'cancelled', 'expired', 'closed'];
+    }
+
+    function isValidPtwRiskLevel(val) {
+      return val in ['low', 'medium', 'high', 'critical'];
+    }
+
+    function isValidPtwPersonRef(p) {
+      return p is map && p.keys().hasAll(['uid', 'name', 'roleLabel']) &&
+        p.uid is string && p.uid.size() <= 128 &&
+        p.name is string && p.name.size() <= 100 &&
+        p.roleLabel is string && p.roleLabel.size() <= 60;
+    }
+
+    function isValidPtwDataUrl(val) {
+      return isPtwStr(val, 24, 160000) && (
+        val[0:23] == 'data:image/jpeg;base64,' ||
+        val[0:22] == 'data:image/png;base64,' ||
+        val[0:23] == 'data:image/webp;base64,'
+      );
+    }
+
+    function isManagerWithAllPtwRoles(orgId) {
+      return isOrgManager(orgId) &&
+        exists(ptwSettingsPath(orgId)) &&
+        get(ptwSettingsPath(orgId)).data.managerHasAllRoles == true;
+    }
+
+    function hasPtwRole(orgId, role) {
+      return isManagerWithAllPtwRoles(orgId) || (
+        exists(ptwDirPath(orgId, request.auth.uid)) &&
+        get(ptwDirPath(orgId, request.auth.uid)).data.active == true &&
+        role in get(ptwDirPath(orgId, request.auth.uid)).data.ptwRoles
+      );
+    }
+
+    function canActAsPtwApprover(orgId) {
+      return isOrgManager(orgId) || (
+        exists(ptwDirPath(orgId, request.auth.uid)) &&
+        get(ptwDirPath(orgId, request.auth.uid)).data.active == true &&
+        get(ptwDirPath(orgId, request.auth.uid)).data.ptwRoles.hasAny(['area_authority', 'hse_officer', 'maintenance_supervisor', 'permit_issuer'])
+      );
+    }
+
+    function canReadPermitData(orgId, pData) {
+      return isOrgManager(orgId) || isOrgViewer(orgId) || (isOrgSupervisor(orgId) && pData.siteId in getMemberData(orgId).siteIds);
+    }
+
+    function canWritePermitSubdoc(orgId, pData) {
+      return isOrgManager(orgId) || (isOrgSupervisor(orgId) && pData.siteId in getMemberData(orgId).siteIds);
+    }
+
+    function isValidPtwSettings(data, orgId) {
+      return data.id == 'default' && data.organizationId == orgId &&
+        isValidPtwCode(data.numberPrefix, 12) &&
+        data.includeTypeCode is bool && data.managerHasAllRoles is bool &&
+        data.requireResumeApproval is bool && data.requireExtensionReassessment is bool &&
+        isPtwInt(data.expiringSoonHours, 1, 72) &&
+        (!('orgLogoDataUrl' in data) || isValidPtwDataUrl(data.orgLogoDataUrl)) &&
+        data.riskMatrix is map &&
+        data.riskMatrix['size'] in [3, 4, 5] &&
+        isPtwInt(data.riskMatrix.lowMax, 1, 25) &&
+        isPtwInt(data.riskMatrix.mediumMax, data.riskMatrix.lowMax, 25) &&
+        isPtwInt(data.riskMatrix.highMax, data.riskMatrix.mediumMax, 25) &&
+        data.updatedBy == request.auth.uid && data.updatedAt == request.time;
+    }
+
+    function isValidPtwDirectoryEntry(data, orgId, memberUid) {
+      return data.keys().hasOnly(['uid', 'organizationId', 'displayName', 'jobTitle', 'ptwRoles', 'siteIds', 'active', 'updatedAt']) &&
+        data.uid == memberUid && data.organizationId == orgId &&
+        isPtwStr(data.displayName, 2, 100) && isPtwStr(data.jobTitle, 0, 100) &&
+        isValidPtwRoleList(data.ptwRoles) && isValidSiteIds(data.siteIds) &&
+        data.active is bool && data.updatedAt == request.time;
+    }
+
+    function isValidPtwPermitType(data, orgId, typeId) {
+      return data.id == typeId && data.organizationId == orgId &&
+        isValidPtwCode(data.code, 10) &&
+        isPtwStr(data.nameAr, 2, 100) && isPtwStr(data.nameFr, 2, 100) &&
+        isPtwStr(data.descriptionAr, 0, 400) && isPtwStr(data.descriptionFr, 0, 400) &&
+        data.requiresLotoByDefault is bool && isValidPtwRoleList(data.defaultApprovalRoles) &&
+        isPtwInt(data.defaultValidityHours, 1, 720) && data.status in ['active', 'disabled'] &&
+        data.isSystemDefault is bool && isPtwInt(data.order, 0, 500) &&
+        isValidId(data.createdBy) && data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPtwTemplate(data, orgId, templateId) {
+      return data.id == templateId && data.organizationId == orgId && isValidId(data.typeId) &&
+        isPtwStr(data.titleAr, 2, 120) && isPtwStr(data.titleFr, 2, 120) &&
+        isPtwStr(data.instructionsAr, 0, 1500) && isPtwStr(data.instructionsFr, 0, 1500) &&
+        data.sections is list && data.sections.size() <= 20 &&
+        data.fields is list && data.fields.size() <= 80 &&
+        isValidPtwRoleList(data.requiredApprovalRoles) && data.requiresLoto is bool &&
+        isValidSiteIds(data.siteIds) && data.siteScope is list && data.siteScope.size() >= 1 && data.siteScope.size() <= 50 &&
+        isPtwInt(data.version, 1, 1000) && data.status in ['active', 'disabled'] &&
+        data.isExample is bool && isValidId(data.createdBy) &&
+        data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitCore(data, orgId, permitId) {
+      return data.id == permitId && data.organizationId == orgId &&
+        isPtwStr(data.permitNumber, 3, 40) && isValidId(data.typeId) && isValidPtwCode(data.typeCode, 10) &&
+        isPtwStr(data.typeNameAr, 2, 100) && isPtwStr(data.typeNameFr, 2, 100) &&
+        isValidId(data.templateId) && isPtwInt(data.templateVersion, 1, 1000) &&
+        isValidId(data.siteId) && isPtwStr(data.siteName, 2, 100) &&
+        isPtwStr(data.department, 0, 100) && isPtwStr(data.exactLocation, 2, 200) &&
+        isPtwStr(data.workDescription, 5, 1500) && isPtwStr(data.workOrderNumber, 0, 60) &&
+        isPtwStr(data.contractor, 0, 140) && isValidDateISO(data.requestDate) &&
+        isValidPtwPersonRef(data.requester) && isValidPtwPersonRef(data.performingSupervisor) &&
+        isValidPtwPersonRef(data.areaAuthority) && isValidPtwPersonRef(data.hseOfficer) && isValidPtwPersonRef(data.permitIssuer) &&
+        data.workers is list && data.workers.size() <= 40 &&
+        isValidDateTimeISO(data.plannedStartAt) && isValidDateTimeISO(data.plannedEndAt) &&
+        data.plannedStartTs is timestamp && data.plannedEndTs is timestamp && data.plannedEndTs > data.plannedStartTs &&
+        data.activeUntil is timestamp &&
+        isValidPtwStatus(data.status) && isPtwStr(data.statusReason, 0, 600) &&
+        isValidPtwRoleList(data.requiredApprovalRoles) && data.approvalSteps is list && data.approvalSteps.size() <= 6 &&
+        isPtwInt(data.requiredStepsCount, 0, 6) && isPtwInt(data.approvedStepsCount, 0, 6) &&
+        data.allApprovalsCompleted is bool &&
+        isPtwInt(data.riskCount, 0, 100) && isValidPtwRiskLevel(data.highestResidualRisk) &&
+        isPtwInt(data.checklistTotal, 0, 100) && isPtwInt(data.checklistAnswered, 0, 100) && data.checklistComplete is bool &&
+        data.lotoRequired is bool && isPtwInt(data.lotoCount, 0, 50) && data.lotoVerified is bool && data.lotoDeisolated is bool &&
+        isPtwInt(data.extensionCount, 0, 50) && isPtwInt(data.suspensionCount, 0, 50) &&
+        data.closureCompleted is bool && isPtwInt(data.attachmentCount, 0, 100) &&
+        isValidId(data.createdBy) && isPtwStr(data.createdByName, 2, 100) &&
+        data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitRisk(data, orgId, permitId, riskId) {
+      return data.id == riskId && data.organizationId == orgId && data.permitId == permitId &&
+        isPtwStr(data.hazard, 2, 400) && isPtwStr(data.consequences, 0, 400) &&
+        isPtwStr(data.existingControls, 0, 800) && isPtwStr(data.additionalControls, 0, 800) &&
+        isPtwInt(data.initialLikelihood, 1, 5) && isPtwInt(data.initialSeverity, 1, 5) &&
+        isPtwInt(data.initialScore, 1, 25) && isValidPtwRiskLevel(data.initialLevel) &&
+        isPtwInt(data.residualLikelihood, 1, 5) && isPtwInt(data.residualSeverity, 1, 5) &&
+        isPtwInt(data.residualScore, 1, 25) && isValidPtwRiskLevel(data.residualLevel) &&
+        isPtwStr(data.responsiblePerson, 0, 100) && isPtwStr(data.responsibleUid, 0, 128) &&
+        isValidId(data.createdBy) && data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitChecklistAnswer(data, orgId, permitId, answerId) {
+      return data.id == answerId && data.organizationId == orgId && data.permitId == permitId &&
+        isValidId(data.sectionId) && isValidId(data.fieldId) &&
+        data.type in ['yes_no', 'checkbox', 'text', 'number', 'date'] &&
+        data.required is bool && data.critical is bool &&
+        isPtwStr(data.value, 0, 600) && isPtwStr(data.note, 0, 600) &&
+        data.answeredBy == request.auth.uid && isPtwStr(data.answeredByName, 2, 100) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidPermitLoto(data, orgId, permitId, lotoId) {
+      return data.id == lotoId && data.organizationId == orgId && data.permitId == permitId &&
+        isPtwStr(data.energySource, 2, 200) && isPtwStr(data.isolationPoint, 2, 200) &&
+        isPtwStr(data.isolationMethod, 2, 200) && isPtwStr(data.lockNumber, 0, 60) &&
+        isPtwStr(data.tagNumber, 0, 60) && isPtwStr(data.responsiblePerson, 2, 100) &&
+        data.verified is bool && data.deisolated is bool &&
+        isValidId(data.createdBy) && data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitApproval(data, orgId, permitId, approvalId) {
+      return data.id == approvalId && data.organizationId == orgId && data.permitId == permitId &&
+        isValidPtwRole(data.role) && isPtwInt(data.order, 0, 10) &&
+        data.status in ['pending', 'approved', 'rejected', 'returned'] &&
+        isPtwStr(data.assignedUid, 0, 128) && isPtwStr(data.assignedName, 0, 100) &&
+        isPtwStr(data.comment, 0, 600) && isPtwStr(data.rejectionReason, 0, 600) &&
+        data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitExtension(data, orgId, permitId, extensionId) {
+      return data.id == extensionId && data.organizationId == orgId && data.permitId == permitId &&
+        isValidDateTimeISO(data.previousEndAt) && isValidDateTimeISO(data.requestedEndAt) &&
+        data.requestedEndTs is timestamp &&
+        (data.extensionHours is int || data.extensionHours is float) &&
+        data.extensionHours > 0 && data.extensionHours <= 720 &&
+        isPtwStr(data.reason, 3, 600) && data.conditionsChanged is bool &&
+        isPtwStr(data.conditionsNotes, 0, 600) && data.risksReverified is bool &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        isValidId(data.requestedByUid) && isPtwStr(data.requestedByName, 2, 100) &&
+        data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitSuspension(data, orgId, permitId, suspensionId) {
+      return data.id == suspensionId && data.organizationId == orgId && data.permitId == permitId &&
+        isPtwStr(data.reason, 3, 600) && isPtwStr(data.conditions, 0, 600) &&
+        isPtwStr(data.requiredActionsBeforeResume, 0, 600) &&
+        isValidId(data.suspendedByUid) && isPtwStr(data.suspendedByName, 2, 100) &&
+        data.suspendedAt is timestamp && data.resumed is bool &&
+        data.createdAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidPermitClosure(data, orgId, permitId, closureId) {
+      return closureId == 'final' && data.id == 'final' &&
+        data.organizationId == orgId && data.permitId == permitId &&
+        data.workCompleted is bool && data.areaCleared is bool &&
+        data.toolsRemoved is bool && data.areaSafe is bool &&
+        data.isolationDeisolatedVerified is bool && data.authorityNotified is bool &&
+        isPtwStr(data.notes, 0, 600) &&
+        data.verifiedByUid == request.auth.uid && isPtwStr(data.verifiedByName, 2, 100) &&
+        data.closedAt == request.time && data.updatedAt == request.time;
+    }
+
+    function isValidPermitAttachment(data, orgId, permitId, attachmentId) {
+      return data.id == attachmentId && data.organizationId == orgId && data.permitId == permitId &&
+        data.category in ['general', 'risk_assessment', 'checklist', 'loto', 'closure', 'signature'] &&
+        isPtwStr(data.fileName, 1, 120) &&
+        data.mimeType in ['image/jpeg', 'image/png', 'image/webp'] &&
+        isValidPtwDataUrl(data.dataUrl) && isPtwInt(data.sizeBytes, 1, 160000) &&
+        isPtwStr(data.note, 0, 600) &&
+        data.createdBy == request.auth.uid && isPtwStr(data.createdByName, 2, 100) &&
+        data.createdAt == request.time;
+    }
+
+    function isValidPermitAuditLog(data, orgId, permitId, logId) {
+      return data.id == logId && data.organizationId == orgId && data.permitId == permitId &&
+        isPtwStr(data.permitNumber, 3, 40) &&
+        isPtwStr(data.action, 5, 60) &&
+        data.actorUid == request.auth.uid && isPtwStr(data.actorName, 2, 100) &&
+        isPtwStr(data.previousValue, 0, 200) && isPtwStr(data.newValue, 0, 200) &&
+        isPtwStr(data.notes, 0, 600) && data.createdAt == request.time;
+    }
+
+
+    // ---------- /supervisorDirectory/{username} (Non-PII Pre-Login Router) ----------
+    match /supervisorDirectory/{username} {
+      allow get: if isValidUsername(username);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidSupervisorDirectory(incoming(), username) &&
+        isOrgManager(incoming().organizationId);
+      allow update: if isValidSupervisorDirectory(incoming(), username) &&
+        incoming().username == existing().username &&
+        incoming().organizationId == existing().organizationId &&
+        (
+          isOrgManager(existing().organizationId) ||
+          (
+            isManagedSupervisorUser(existing().organizationId) &&
+            request.auth.token.email.lower() == existing().authEmail &&
+            existing().requiresPasswordChange == true &&
+            incoming().requiresPasswordChange == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['requiresPasswordChange', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // ---------- /users/{uid} (Private PII Pointer) ----------
+    match /users/{uid} {
+      allow get: if isSignedIn() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        (
+          isVerifiedUser() ||
+          (request.auth.token.email is string && isSyntheticEmailFormat(request.auth.token.email))
+        );
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(uid) &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().createdAt == request.time &&
+        (
+          (
+            request.auth.uid == uid &&
+            hasAuthEmail() &&
+            incoming().email == request.auth.token.email.lower() &&
+            getAfter(memberPath(incoming().organizationId, uid)).data.role == incoming().role &&
+            getAfter(memberPath(incoming().organizationId, uid)).data.status == 'active'
+          ) ||
+          (
+            isOrgManager(incoming().organizationId) &&
+            incoming().role == 'supervisor' &&
+            isSyntheticEmailForOrg(incoming().email, incoming().organizationId) &&
+            getAfter(memberPath(incoming().organizationId, uid)).data.accountType == 'supervisor_managed' &&
+            getAfter(memberPath(incoming().organizationId, uid)).data.role == 'supervisor' &&
+            getAfter(memberPath(incoming().organizationId, uid)).data.status == 'active' &&
+            getAfter(memberPath(incoming().organizationId, uid)).data.email == incoming().email
+          )
+        );
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            isVerifiedUser() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['locale', 'theme', 'displayName', 'updatedAt'])
+          ) ||
+          (
+            isManagedSupervisorUser(existing().organizationId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['locale', 'theme', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // ---------- /invites/{inviteId} ----------
+    match /invites/{inviteId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        hasAuthEmail() &&
+        (existing().email == request.auth.token.email.lower() || isOrgManager(existing().organizationId));
+      allow list: if isVerifiedUser() &&
+        hasAuthEmail() &&
+        (existing().email == request.auth.token.email.lower() || isOrgManager(existing().organizationId));
+      allow create: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        isValidInvite(incoming(), inviteId) &&
+        incoming().status == 'pending' &&
+        incoming().invitedByUid == request.auth.uid &&
+        !('acceptedByUid' in incoming()) &&
+        incoming().createdAt == request.time &&
+        isOrgManager(incoming().organizationId);
+      allow update: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        hasAuthEmail() &&
+        isValidInvite(incoming(), inviteId) &&
+        incoming().id == existing().id &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().organizationName == existing().organizationName &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().siteIds == existing().siteIds &&
+        incoming().invitedByUid == existing().invitedByUid &&
+        incoming().invitedByName == existing().invitedByName &&
+        incoming().createdAt == existing().createdAt &&
+        existing().status == 'pending' &&
+        (
+          (
+            incoming().status == 'revoked' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            isOrgManager(existing().organizationId)
+          ) ||
+          (
+            incoming().status == 'accepted' &&
+            incoming().acceptedByUid == request.auth.uid &&
+            existing().email == request.auth.token.email.lower() &&
+            isInviteUnexpired(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'updatedAt']) &&
+            getAfter(memberPath(existing().organizationId, request.auth.uid)).data.acceptedInviteId == inviteId &&
+            getAfter(memberPath(existing().organizationId, request.auth.uid)).data.status == 'active'
+          )
+        );
+      allow delete: if false;
+    }
+
+    // ---------- /organizations/{orgId} ----------
+    match /organizations/{orgId} {
+      allow get: if isVerifiedUser() && isValidId(orgId) && isActiveOrgMember(orgId);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(orgId) &&
+        isValidOrganization(incoming(), orgId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().seedSitesLoaded == false &&
+        incoming().createdAt == request.time &&
+        getAfter(memberPath(orgId, request.auth.uid)).data.role == 'manager' &&
+        getAfter(memberPath(orgId, request.auth.uid)).data.status == 'active' &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.organizationId == orgId;
+      allow update: if isVerifiedUser() &&
+        isValidId(orgId) &&
+        isValidOrganization(incoming(), orgId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        isOrgManager(orgId) &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'employerNumber', 'wilaya', 'updatedAt']) ||
+          (incoming().seedSitesLoaded == true && incoming().diff(existing()).affectedKeys().hasOnly(['seedSitesLoaded', 'updatedAt'])) ||
+          (incoming().seedTemplatesLoaded == true && incoming().diff(existing()).affectedKeys().hasOnly(['seedTemplatesLoaded', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      // ---------- /members/{memberUid} ----------
+      match /members/{memberUid} {
+        allow get: if isValidId(orgId) &&
+          isValidId(memberUid) &&
+          (
+            (isSignedIn() && request.auth.uid == memberUid && (isVerifiedUser() || isManagedSupervisorUser(orgId))) ||
+            isOrgManager(orgId)
+          );
+        allow list: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isOrgManager(orgId);
+        allow create: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isValidId(memberUid) &&
+          isValidMember(incoming(), orgId, memberUid) &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          (
+            (
+              hasAuthEmail() &&
+              incoming().uid == request.auth.uid &&
+              incoming().email == request.auth.token.email.lower() &&
+              incoming().role == 'manager' &&
+              !('acceptedInviteId' in incoming()) &&
+              !exists(/databases/$(database)/documents/organizations/$(orgId)) &&
+              getAfter(/databases/$(database)/documents/organizations/$(orgId)).data.ownerUid == request.auth.uid
+            ) ||
+            (
+              hasAuthEmail() &&
+              incoming().uid == request.auth.uid &&
+              incoming().email == request.auth.token.email.lower() &&
+              'acceptedInviteId' in incoming() &&
+              exists(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)) &&
+              isInviteUnexpired(get(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data) &&
+              get(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.status == 'pending' &&
+              get(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.organizationId == orgId &&
+              get(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.email == request.auth.token.email.lower() &&
+              get(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.role == incoming().role &&
+              get(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.siteIds == incoming().siteIds &&
+              getAfter(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.status == 'accepted' &&
+              getAfter(/databases/$(database)/documents/invites/$(incoming().acceptedInviteId)).data.acceptedByUid == request.auth.uid
+            ) ||
+            (
+              isOrgManager(orgId) &&
+              incoming().accountType == 'supervisor_managed' &&
+              incoming().role == 'supervisor' &&
+              incoming().mustChangePassword == true &&
+              isSyntheticEmailForOrg(incoming().email, orgId) &&
+              !('acceptedInviteId' in incoming())
+            )
+          );
+        allow update: if isValidId(orgId) &&
+          isValidId(memberUid) &&
+          isValidMember(incoming(), orgId, memberUid) &&
+          incoming().uid == existing().uid &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().email == existing().email &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            (
+              isOrgManager(orgId) &&
+              (
+                (
+                  memberUid != request.auth.uid &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'role', 'siteIds', 'status', 'displayName', 'firstName', 'lastName',
+                    'phone', 'replacedByUid', 'organizationName', 'updatedAt'
+                  ])
+                ) ||
+                (
+                  memberUid == request.auth.uid &&
+                  incoming().role == 'manager' &&
+                  incoming().status == 'active' &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'siteIds', 'updatedAt'])
+                )
+              )
+            ) ||
+            (
+              isManagedSupervisorUser(orgId) &&
+              memberUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword', 'lastLoginAt', 'updatedAt'])
+            )
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isValidId(memberUid) &&
+          memberUid != request.auth.uid &&
+          isOrgManager(orgId);
+      }
+
+      // ---------- /sites/{siteId} ----------
+      match /sites/{siteId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(siteId) && canAccessSite(orgId, siteId);
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            isOrgManager(orgId) ||
+            isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().id in getMemberData(orgId).siteIds)
+          );
+        allow create: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isValidId(siteId) &&
+          isValidSite(incoming(), orgId, siteId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          isOrgManager(orgId);
+        allow update: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isValidId(siteId) &&
+          isValidSite(incoming(), orgId, siteId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          isOrgManager(orgId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'isExample', 'updatedAt']) ||
+            (existing().status == 'active' && incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+            (existing().status == 'archived' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // ---------- /templates/{templateId} ----------
+      match /templates/{templateId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(templateId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) || (isOrgSupervisor(orgId) && isTemplateVisibleToSupervisor(existing(), orgId)));
+        allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) || (isOrgSupervisor(orgId) && isTemplateVisibleToSupervisor(existing(), orgId)));
+        allow create: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isValidId(templateId) &&
+          isValidTemplate(incoming(), orgId, templateId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          isOrgManager(orgId);
+        allow update: if isVerifiedUser() &&
+          isValidId(orgId) &&
+          isValidId(templateId) &&
+          isValidTemplate(incoming(), orgId, templateId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          isOrgManager(orgId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'category', 'isExample', 'sectionCount', 'questionCount', 'siteIds', 'siteScope', 'updatedAt']) ||
+            (existing().status == 'active' && incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+            (existing().status == 'archived' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+        allow delete: if false;
+
+        match /sections/{sectionId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(templateId) && isValidId(sectionId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) && isTemplateVisibleToSupervisor(get(/databases/$(database)/documents/organizations/$(orgId)/templates/$(templateId)).data, orgId)));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(templateId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) && isTemplateVisibleToSupervisor(get(/databases/$(database)/documents/organizations/$(orgId)/templates/$(templateId)).data, orgId)));
+          allow create: if isVerifiedUser() &&
+            isValidId(orgId) && isValidId(templateId) && isValidId(sectionId) &&
+            isValidTemplateSection(incoming(), orgId, templateId, sectionId) &&
+            incoming().createdAt == request.time &&
+            isOrgManager(orgId);
+          allow update: if isVerifiedUser() &&
+            isValidId(orgId) && isValidId(templateId) && isValidId(sectionId) &&
+            isValidTemplateSection(incoming(), orgId, templateId, sectionId) &&
+            incoming().id == existing().id &&
+            incoming().organizationId == existing().organizationId &&
+            incoming().templateId == existing().templateId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'order', 'updatedAt']) &&
+            isOrgManager(orgId);
+          allow delete: if isVerifiedUser() &&
+            isValidId(orgId) && isValidId(templateId) && isValidId(sectionId) &&
+            isOrgManager(orgId);
+        }
+
+        match /questions/{questionId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(templateId) && isValidId(questionId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) && isTemplateVisibleToSupervisor(get(/databases/$(database)/documents/organizations/$(orgId)/templates/$(templateId)).data, orgId)));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(templateId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) && isTemplateVisibleToSupervisor(get(/databases/$(database)/documents/organizations/$(orgId)/templates/$(templateId)).data, orgId)));
+          allow create: if isVerifiedUser() &&
+            isValidId(orgId) && isValidId(templateId) && isValidId(questionId) &&
+            isValidTemplateQuestion(incoming(), orgId, templateId, questionId) &&
+            incoming().createdAt == request.time &&
+            isOrgManager(orgId);
+          allow update: if isVerifiedUser() &&
+            isValidId(orgId) && isValidId(templateId) && isValidId(questionId) &&
+            isValidTemplateQuestion(incoming(), orgId, templateId, questionId) &&
+            incoming().id == existing().id &&
+            incoming().organizationId == existing().organizationId &&
+            incoming().templateId == existing().templateId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['sectionId', 'text', 'type', 'order', 'options', 'photoRequired', 'critical', 'subQuestions', 'isExample', 'updatedAt']) &&
+            isOrgManager(orgId);
+          allow delete: if isVerifiedUser() &&
+            isValidId(orgId) && isValidId(templateId) && isValidId(questionId) &&
+            isOrgManager(orgId);
+        }
+      }
+
+      // ---------- /inspections/{inspectionId} ----------
+      match /inspections/{inspectionId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(inspectionId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().supervisorUid == request.auth.uid));
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            isOrgManager(orgId) ||
+            isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().supervisorUid == request.auth.uid)
+          );
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(inspectionId) &&
+          isValidInspection(incoming(), orgId, inspectionId) &&
+          canWriteSite(orgId, incoming().siteId);
+        allow update: if false;
+        allow delete: if false;
+
+        match /answers/{answerId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(inspectionId) && isValidId(answerId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.supervisorUid == request.auth.uid));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(inspectionId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.supervisorUid == request.auth.uid));
+          allow create: if isAuthorizedForOrg(orgId) &&
+            isValidId(orgId) && isValidId(inspectionId) && isValidId(answerId) &&
+            isValidInspectionAnswer(incoming(), orgId, inspectionId, answerId) &&
+            canWriteSite(orgId, getAfter(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.siteId);
+          allow update, delete: if false;
+        }
+
+        match /photos/{photoId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(inspectionId) && isValidId(photoId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.supervisorUid == request.auth.uid));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(inspectionId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.supervisorUid == request.auth.uid));
+          allow create: if isAuthorizedForOrg(orgId) &&
+            isValidId(orgId) && isValidId(inspectionId) && isValidId(photoId) &&
+            isValidStoredPhoto(incoming(), orgId, 'inspection', inspectionId, photoId) &&
+            canWriteSite(orgId, getAfter(/databases/$(database)/documents/organizations/$(orgId)/inspections/$(inspectionId)).data.siteId);
+          allow update, delete: if false;
+        }
+      }
+
+      // ---------- /actions/{actionId} ----------
+      match /actions/{actionId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(actionId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) || canSupervisorAccessAction(orgId, existing()));
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            isOrgManager(orgId) ||
+            isOrgViewer(orgId) ||
+            canSupervisorAccessAction(orgId, existing())
+          );
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(actionId) &&
+          isValidAction(incoming(), orgId, actionId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().status == 'open' &&
+          incoming().createdAt == request.time &&
+          canWriteSite(orgId, incoming().siteId);
+        allow update: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(actionId) &&
+          isValidAction(incoming(), orgId, actionId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().siteId == existing().siteId &&
+          incoming().inspectionId == existing().inspectionId &&
+          incoming().questionId == existing().questionId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            (
+              isOrgManager(orgId) &&
+              (
+                (existing().status == 'open' && incoming().diff(existing()).affectedKeys().hasOnly(['assigneeUid', 'assigneeName', 'dueDate', 'note', 'updatedAt'])) ||
+                (existing().status == 'open' && incoming().status == 'done' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'afterPhotoId', 'completedAt', 'updatedAt']))
+              )
+            ) ||
+            (
+              canSupervisorAccessAction(orgId, existing()) &&
+              (
+                (existing().status == 'open' && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'updatedAt'])) ||
+                (existing().status == 'open' && incoming().status == 'done' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'afterPhotoId', 'completedAt', 'updatedAt']))
+              )
+            )
+          );
+        allow delete: if false;
+
+        match /photos/{photoId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(actionId) && isValidId(photoId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              canSupervisorAccessAction(orgId, get(/databases/$(database)/documents/organizations/$(orgId)/actions/$(actionId)).data));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(actionId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              canSupervisorAccessAction(orgId, get(/databases/$(database)/documents/organizations/$(orgId)/actions/$(actionId)).data));
+          allow create: if isAuthorizedForOrg(orgId) &&
+            isValidId(orgId) && isValidId(actionId) && isValidId(photoId) &&
+            isValidStoredPhoto(incoming(), orgId, 'action', actionId, photoId) &&
+            (isOrgManager(orgId) ||
+              canSupervisorAccessAction(orgId, getAfter(/databases/$(database)/documents/organizations/$(orgId)/actions/$(actionId)).data));
+          allow update, delete: if false;
+        }
+
+        match /comments/{commentId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(actionId) && isValidId(commentId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              canSupervisorAccessAction(orgId, get(/databases/$(database)/documents/organizations/$(orgId)/actions/$(actionId)).data));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(actionId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              canSupervisorAccessAction(orgId, get(/databases/$(database)/documents/organizations/$(orgId)/actions/$(actionId)).data));
+          allow create: if isAuthorizedForOrg(orgId) &&
+            isValidId(orgId) && isValidId(actionId) && isValidId(commentId) &&
+            isValidActionComment(incoming(), orgId, actionId, commentId) &&
+            (isOrgManager(orgId) ||
+              canSupervisorAccessAction(orgId, get(/databases/$(database)/documents/organizations/$(orgId)/actions/$(actionId)).data));
+          allow update, delete: if false;
+        }
+      }
+
+      // ---------- /accidents/{accidentId} ----------
+      match /accidents/{accidentId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(accidentId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().createdBy == request.auth.uid));
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            isOrgManager(orgId) ||
+            isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().createdBy == request.auth.uid)
+          );
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(accidentId) &&
+          isValidAccidentReportCreate(incoming(), orgId, accidentId) &&
+          canWriteSite(orgId, incoming().siteId);
+        allow update: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(accidentId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().siteId == existing().siteId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          existing().status == 'open' &&
+          (
+            (
+              isOrgManager(orgId) &&
+              incoming().status == 'declared' &&
+              incoming().declaredByUid == request.auth.uid &&
+              incoming().declaredByName is string && incoming().declaredByName.size() >= 2 && incoming().declaredByName.size() <= 100 &&
+              incoming().declaredAt == request.time &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'declaredAt', 'declaredByUid', 'declaredByName', 'updatedAt'])
+            ) ||
+            (
+              (isOrgManager(orgId) ||
+                (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().createdBy == request.auth.uid)) &&
+              incoming().status == 'open' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['photoIds']) &&
+              isValidPhotoIdList(incoming().photoIds) &&
+              incoming().photoIds.size() >= existing().photoIds.size() &&
+              incoming().photoIds.size() <= 4 &&
+              incoming().photoIds.hasAll(existing().photoIds)
+            )
+          );
+        allow delete: if false;
+
+        match /photos/{photoId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(accidentId) && isValidId(photoId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.createdBy == request.auth.uid));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(accidentId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.createdBy == request.auth.uid));
+          allow create: if isAuthorizedForOrg(orgId) &&
+            isValidId(orgId) && isValidId(accidentId) && isValidId(photoId) &&
+            isValidStoredPhoto(incoming(), orgId, 'accident', accidentId, photoId) &&
+            exists(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)) &&
+            get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.status == 'open' &&
+            (
+              isOrgManager(orgId) ||
+              (
+                isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/accidents/$(accidentId)).data.createdBy == request.auth.uid
+              )
+            );
+          allow update, delete: if false;
+        }
+      }
+
+      // ---------- /nearMisses/{nearMissId} ----------
+      match /nearMisses/{nearMissId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(nearMissId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().createdBy == request.auth.uid));
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            isOrgManager(orgId) ||
+            isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds && existing().createdBy == request.auth.uid)
+          );
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(nearMissId) &&
+          isValidNearMissReport(incoming(), orgId, nearMissId) &&
+          canWriteSite(orgId, incoming().siteId);
+        allow update, delete: if false;
+
+        match /photos/{photoId} {
+          allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(nearMissId) && isValidId(photoId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/nearMisses/$(nearMissId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/nearMisses/$(nearMissId)).data.createdBy == request.auth.uid));
+          allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(nearMissId) &&
+            (isOrgManager(orgId) || isOrgViewer(orgId) ||
+              (isOrgSupervisor(orgId) &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/nearMisses/$(nearMissId)).data.siteId in getMemberData(orgId).siteIds &&
+                get(/databases/$(database)/documents/organizations/$(orgId)/nearMisses/$(nearMissId)).data.createdBy == request.auth.uid));
+          allow create: if isAuthorizedForOrg(orgId) &&
+            isValidId(orgId) && isValidId(nearMissId) && isValidId(photoId) &&
+            isValidStoredPhoto(incoming(), orgId, 'nearMiss', nearMissId, photoId) &&
+            canWriteSite(orgId, getAfter(/databases/$(database)/documents/organizations/$(orgId)/nearMisses/$(nearMissId)).data.siteId);
+          allow update, delete: if false;
+        }
+      }
+
+      // ---------- /schedules/{scheduleId} ----------
+      match /schedules/{scheduleId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(scheduleId) && canAccessSite(orgId, existing().siteId);
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            isOrgManager(orgId) ||
+            isOrgViewer(orgId) ||
+            (isOrgSupervisor(orgId) && existing().siteId in getMemberData(orgId).siteIds)
+          );
+        allow create: if isVerifiedUser() &&
+          isValidId(orgId) && isValidId(scheduleId) &&
+          isValidSchedule(incoming(), orgId, scheduleId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          isOrgManager(orgId);
+        allow update: if isVerifiedUser() &&
+          isValidId(orgId) && isValidId(scheduleId) &&
+          isValidSchedule(incoming(), orgId, scheduleId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          isOrgManager(orgId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['siteId', 'siteName', 'templateId', 'templateTitle', 'frequency', 'dayOfWeek', 'shift', 'updatedAt']) ||
+            (existing().status == 'active' && incoming().status == 'paused' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+            (existing().status == 'paused' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(orgId) && isValidId(scheduleId) &&
+          isOrgManager(orgId);
+      }
+
+      // ---------- /auditLog/{logId} ----------
+      match /auditLog/{logId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(logId) && isOrgManager(orgId);
+        allow list: if isVerifiedUser() && isValidId(orgId) && isOrgManager(orgId);
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          isValidId(logId) &&
+          hasAuthEmail() &&
+          isValidAuditLog(incoming(), orgId, logId) &&
+          incoming().actorEmail == request.auth.token.email.lower() &&
+          (
+            isOrgManager(orgId) ||
+            (isOrgSupervisor(orgId) && incoming().action in ['inspection.created', 'action.updated', 'action.completed', 'accident.created', 'near_miss.created']) ||
+            (incoming().action == 'org.created' && getAfter(/databases/$(database)/documents/organizations/$(orgId)).data.ownerUid == request.auth.uid) ||
+            (incoming().action == 'invite.accepted' && getAfter(memberPath(orgId, request.auth.uid)).data.status == 'active')
+          );
+        allow update, delete: if false;
+      }
+
+      // ---------- /notifications/{notifId} ----------
+      match /notifications/{notifId} {
+        allow get: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(notifId) &&
+          (
+            (isOrgManager(orgId) && existing().recipientRole == 'manager') ||
+            (isOrgSupervisor(orgId) && existing().recipientRole == 'supervisor' && existing().recipientUid == request.auth.uid)
+          );
+        allow list: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) &&
+          (
+            (isOrgManager(orgId) && existing().recipientRole == 'manager') ||
+            (isOrgSupervisor(orgId) && existing().recipientRole == 'supervisor' && existing().recipientUid == request.auth.uid)
+          );
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(notifId) &&
+          isValidNotification(incoming(), orgId, notifId) &&
+          incoming().actorUid == request.auth.uid &&
+          incoming().read == false &&
+          !('readAt' in incoming()) &&
+          !('readByUid' in incoming()) &&
+          incoming().createdAt == request.time &&
+          (
+            (
+              isOrgSupervisor(orgId) &&
+              incoming().recipientRole == 'manager' &&
+              !('recipientUid' in incoming()) &&
+              incoming().type in [
+                'accident.created', 'near_miss.created', 'inspection.critical_failure', 'action.completed',
+                'ptw.submitted', 'ptw.suspended', 'ptw.extension_requested', 'ptw.closed'
+              ] &&
+              'siteId' in incoming() &&
+              incoming().siteId in getMemberData(orgId).siteIds
+            ) ||
+            (
+              isOrgManager(orgId) &&
+              incoming().recipientRole == 'supervisor' &&
+              'recipientUid' in incoming() &&
+              incoming().type in [
+                'action.assigned', 'supervisor.sites_updated', 'supervisor.disabled',
+                'ptw.approved', 'ptw.rejected', 'ptw.returned', 'ptw.activated', 'ptw.suspended', 'ptw.closed'
+              ]
+            )
+          );
+        allow update: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(notifId) &&
+          isValidNotification(incoming(), orgId, notifId) &&
+          existing().read == false &&
+          incoming().read == true &&
+          incoming().readAt == request.time &&
+          incoming().readByUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'readByUid']) &&
+          (
+            (isOrgManager(orgId) && existing().recipientRole == 'manager') ||
+            (isOrgSupervisor(orgId) && existing().recipientRole == 'supervisor' && existing().recipientUid == request.auth.uid)
+          );
+        allow delete: if false;
+      }
+
+      // ---------- /ptwSettings/{settingsId} ----------
+      match /ptwSettings/{settingsId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && settingsId == 'default';
+        allow list: if false;
+        allow create: if isOrgManager(orgId) && isValidId(orgId) && settingsId == 'default' &&
+          isValidPtwSettings(incoming(), orgId);
+        allow update: if isOrgManager(orgId) && isValidId(orgId) && settingsId == 'default' &&
+          isValidPtwSettings(incoming(), orgId) &&
+          incoming().organizationId == existing().organizationId;
+        allow delete: if false;
+      }
+
+      // ---------- /ptwCounters/{yearId} ----------
+      match /ptwCounters/{yearId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && yearId.matches('^20[2-9][0-9]$');
+        allow list: if false;
+        allow create: if (isOrgManager(orgId) || (isOrgSupervisor(orgId) && getMemberData(orgId).siteIds.size() > 0)) &&
+          isValidId(orgId) && yearId.matches('^20[2-9][0-9]$') &&
+          incoming().keys().hasAll(['year', 'organizationId', 'nextSeq', 'updatedAt']) &&
+          incoming().keys().hasOnly(['year', 'organizationId', 'nextSeq', 'updatedAt']) &&
+          incoming().year is int && incoming().year >= 2024 && incoming().year <= 2100 &&
+          incoming().organizationId == orgId &&
+          incoming().nextSeq == 2 &&
+          incoming().updatedAt == request.time;
+        allow update: if (isOrgManager(orgId) || (isOrgSupervisor(orgId) && getMemberData(orgId).siteIds.size() > 0)) &&
+          isValidId(orgId) && yearId.matches('^20[2-9][0-9]$') &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().year == existing().year &&
+          incoming().nextSeq is int && incoming().nextSeq == existing().nextSeq + 1 &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextSeq', 'updatedAt']) &&
+          incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      // ---------- /ptwDirectory/{memberUid} ----------
+      match /ptwDirectory/{memberUid} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(memberUid);
+        allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId);
+        allow create: if isOrgManager(orgId) && isValidId(orgId) && isValidId(memberUid) &&
+          isValidPtwDirectoryEntry(incoming(), orgId, memberUid);
+        allow update: if isOrgManager(orgId) && isValidId(orgId) && isValidId(memberUid) &&
+          isValidPtwDirectoryEntry(incoming(), orgId, memberUid) &&
+          incoming().uid == existing().uid &&
+          incoming().organizationId == existing().organizationId;
+        allow delete: if false;
+      }
+
+      // ---------- /ptwTypes/{typeId} ----------
+      match /ptwTypes/{typeId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(typeId);
+        allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId);
+        allow create: if isOrgManager(orgId) && isValidId(orgId) && isValidId(typeId) &&
+          isValidPtwPermitType(incoming(), orgId, typeId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update: if isOrgManager(orgId) && isValidId(orgId) && isValidId(typeId) &&
+          isValidPtwPermitType(incoming(), orgId, typeId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt;
+        allow delete: if false;
+      }
+
+      // ---------- /ptwTemplates/{templateId} ----------
+      match /ptwTemplates/{templateId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(templateId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) || isTemplateVisibleToSupervisor(existing(), orgId));
+        allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) &&
+          (isOrgManager(orgId) || isOrgViewer(orgId) || isTemplateVisibleToSupervisor(existing(), orgId));
+        allow create: if isOrgManager(orgId) && isValidId(orgId) && isValidId(templateId) &&
+          isValidPtwTemplate(incoming(), orgId, templateId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update: if isOrgManager(orgId) && isValidId(orgId) && isValidId(templateId) &&
+          isValidPtwTemplate(incoming(), orgId, templateId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().typeId == existing().typeId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt;
+        allow delete: if false;
+      }
+
+      // ---------- /permits/{permitId} ----------
+      match /permits/{permitId} {
+        allow get: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+          canReadPermitData(orgId, existing());
+        allow list: if isAuthorizedForOrg(orgId) && isValidId(orgId) &&
+          canReadPermitData(orgId, existing());
+        allow create: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(permitId) &&
+          isValidPermitCore(incoming(), orgId, permitId) &&
+          canWriteSite(orgId, incoming().siteId) &&
+          incoming().status == 'draft' &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().approvedStepsCount == 0 &&
+          incoming().allApprovalsCompleted == false &&
+          incoming().closureCompleted == false &&
+          incoming().extensionCount == 0 &&
+          incoming().suspensionCount == 0;
+        allow update: if isAuthorizedForOrg(orgId) &&
+          isValidId(orgId) && isValidId(permitId) &&
+          isValidPermitCore(incoming(), orgId, permitId) &&
+          canWriteSite(orgId, existing().siteId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().permitNumber == existing().permitNumber &&
+          incoming().typeId == existing().typeId &&
+          incoming().siteId == existing().siteId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            // 1) Draft edits or summary sync by creator/manager
+            (existing().status == 'draft' && incoming().status == 'draft' && (isOrgManager(orgId) || existing().createdBy == request.auth.uid)) ||
+            // 2) Draft -> Submitted (requires >= 1 risk item and completed checklist)
+            (existing().status == 'draft' && incoming().status == 'submitted' &&
+              (isOrgManager(orgId) || existing().createdBy == request.auth.uid) &&
+              incoming().riskCount >= 1 &&
+              incoming().checklistComplete == true &&
+              incoming().requiredStepsCount >= 1) ||
+            // 3) Submitted -> Under Review
+            (existing().status == 'submitted' && incoming().status == 'under_review' &&
+              canActAsPtwApprover(orgId)) ||
+            // 4) Approval step progress sync during under_review
+            (existing().status == 'under_review' && incoming().status == 'under_review' &&
+              canActAsPtwApprover(orgId)) ||
+            // 5) Under Review -> Approved (all required approvals done)
+            (existing().status == 'under_review' && incoming().status == 'approved' &&
+              canActAsPtwApprover(orgId) &&
+              incoming().requiredStepsCount >= 1 &&
+              incoming().approvedStepsCount == incoming().requiredStepsCount &&
+              incoming().allApprovalsCompleted == true) ||
+            // 6) Under Review -> Rejected or Returned to Draft (requires reason)
+            (existing().status == 'under_review' && incoming().status in ['rejected', 'draft'] &&
+              canActAsPtwApprover(orgId) &&
+              incoming().statusReason.size() >= 3) ||
+            // 7) Approved -> Active (permit issuer or manager; approvals + LOTO + validity checked)
+            (existing().status == 'approved' && incoming().status == 'active' &&
+              (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer')) &&
+              existing().allApprovalsCompleted == true &&
+              (!existing().lotoRequired || existing().lotoVerified == true) &&
+              incoming().actualStartAt is timestamp &&
+              request.time <= existing().activeUntil) ||
+            // 8) Active -> Suspended (requires reason)
+            (existing().status == 'active' && incoming().status == 'suspended' &&
+              incoming().statusReason.size() >= 3 &&
+              incoming().suspensionCount == existing().suspensionCount + 1) ||
+            // 9) Suspended -> Active (resume; permit issuer or manager; within validity)
+            (existing().status == 'suspended' && incoming().status == 'active' &&
+              (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer')) &&
+              (!existing().lotoRequired || existing().lotoVerified == true) &&
+              request.time < existing().activeUntil) ||
+            // 10) Extension approval on active or expired permit (advances activeUntil)
+            (existing().status in ['active', 'expired'] && incoming().status == 'active' &&
+              (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer')) &&
+              incoming().activeUntil > existing().activeUntil &&
+              incoming().activeUntil > request.time &&
+              incoming().extensionCount == existing().extensionCount + 1) ||
+            // 11) Mark expired once past activeUntil
+            (existing().status in ['approved', 'active', 'suspended'] && incoming().status == 'expired' &&
+              request.time >= existing().activeUntil) ||
+            // 12) Close permit (mandatory closure checks + LOTO de-isolated if required)
+            (existing().status in ['active', 'suspended', 'expired'] && incoming().status == 'closed' &&
+              (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer') || hasPtwRole(orgId, 'area_authority') || hasPtwRole(orgId, 'hse_officer')) &&
+              incoming().closureCompleted == true &&
+              (!existing().lotoRequired || existing().lotoDeisolated == true) &&
+              incoming().actualEndAt is timestamp) ||
+            // 13) Cancel before activation
+            (existing().status in ['draft', 'submitted', 'under_review', 'approved'] && incoming().status == 'cancelled' &&
+              incoming().statusReason.size() >= 3 &&
+              ((existing().status == 'draft' && existing().createdBy == request.auth.uid) || isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer'))) ||
+            // 14) Same-status summary counter updates (LOTO/attachment/risk/checklist sync)
+            (existing().status == incoming().status &&
+              existing().status in ['submitted', 'under_review', 'approved', 'active', 'suspended'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'lotoCount', 'lotoVerified', 'lotoDeisolated', 'attachmentCount',
+                'riskCount', 'highestResidualRisk', 'checklistAnswered', 'checklistComplete', 'updatedAt'
+              ]))
+          );
+        allow delete: if false;
+
+        // ---------- /permits/{permitId}/risks/{riskId} ----------
+        match /risks/{riskId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create, update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(riskId) &&
+            isValidPermitRisk(incoming(), orgId, permitId, riskId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            get(permitPath(orgId, permitId)).data.status in ['draft', 'under_review', 'active', 'suspended'];
+          allow delete: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(riskId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            get(permitPath(orgId, permitId)).data.status == 'draft';
+        }
+
+        // ---------- /permits/{permitId}/checklistAnswers/{answerId} ----------
+        match /checklistAnswers/{answerId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create, update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(answerId) &&
+            isValidPermitChecklistAnswer(incoming(), orgId, permitId, answerId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            get(permitPath(orgId, permitId)).data.status in ['draft', 'under_review'];
+          allow delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/loto/{lotoId} ----------
+        match /loto/{lotoId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(lotoId) &&
+            isValidPermitLoto(incoming(), orgId, permitId, lotoId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            get(permitPath(orgId, permitId)).data.status in ['draft', 'submitted', 'under_review', 'approved'] &&
+            incoming().createdBy == request.auth.uid &&
+            incoming().createdAt == request.time &&
+            incoming().verified == false &&
+            incoming().deisolated == false;
+          allow update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(lotoId) &&
+            isValidPermitLoto(incoming(), orgId, permitId, lotoId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            incoming().id == existing().id &&
+            incoming().organizationId == existing().organizationId &&
+            incoming().permitId == existing().permitId &&
+            incoming().createdBy == existing().createdBy &&
+            incoming().createdAt == existing().createdAt &&
+            (
+              (isOrgManager(orgId) || hasPtwRole(orgId, 'area_authority') || hasPtwRole(orgId, 'maintenance_supervisor') || hasPtwRole(orgId, 'permit_issuer')) ||
+              (get(permitPath(orgId, permitId)).data.status == 'draft' && incoming().verified == false && incoming().deisolated == false)
+            );
+          allow delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/approvals/{approvalId} ----------
+        match /approvals/{approvalId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(approvalId) &&
+            isValidPermitApproval(incoming(), orgId, permitId, approvalId) &&
+            existsAfter(permitPath(orgId, permitId)) &&
+            canWritePermitSubdoc(orgId, getAfter(permitPath(orgId, permitId)).data) &&
+            getAfter(permitPath(orgId, permitId)).data.status == 'draft' &&
+            incoming().status == 'pending' &&
+            incoming().createdAt == request.time;
+          allow update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(approvalId) &&
+            isValidPermitApproval(incoming(), orgId, permitId, approvalId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            incoming().id == existing().id &&
+            incoming().organizationId == existing().organizationId &&
+            incoming().permitId == existing().permitId &&
+            incoming().role == existing().role &&
+            incoming().createdAt == existing().createdAt &&
+            (
+              (
+                existing().status == 'pending' &&
+                incoming().status in ['approved', 'rejected', 'returned'] &&
+                incoming().decidedByUid == request.auth.uid &&
+                incoming().decidedAt == request.time &&
+                (incoming().status != 'rejected' || incoming().rejectionReason.size() >= 3) &&
+                (incoming().status != 'returned' || incoming().rejectionReason.size() >= 3) &&
+                (isOrgManager(orgId) || hasPtwRole(orgId, existing().role))
+              ) ||
+              (
+                // Resetting step to pending when a returned permit is re-submitted
+                existing().status in ['pending', 'approved', 'rejected', 'returned'] &&
+                incoming().status == 'pending' &&
+                get(permitPath(orgId, permitId)).data.status == 'draft' &&
+                (isOrgManager(orgId) || get(permitPath(orgId, permitId)).data.createdBy == request.auth.uid)
+              )
+            );
+          allow delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/extensions/{extensionId} ----------
+        match /extensions/{extensionId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(extensionId) &&
+            isValidPermitExtension(incoming(), orgId, permitId, extensionId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            get(permitPath(orgId, permitId)).data.status in ['active', 'expired'] &&
+            incoming().status == 'pending' &&
+            incoming().requestedByUid == request.auth.uid &&
+            incoming().createdAt == request.time;
+          allow update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(extensionId) &&
+            isValidPermitExtension(incoming(), orgId, permitId, extensionId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            existing().status == 'pending' &&
+            incoming().status in ['approved', 'rejected'] &&
+            incoming().decidedByUid == request.auth.uid &&
+            incoming().decidedAt == request.time &&
+            incoming().createdAt == existing().createdAt &&
+            (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer') || hasPtwRole(orgId, 'hse_officer') || hasPtwRole(orgId, 'area_authority'));
+          allow delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/suspensions/{suspensionId} ----------
+        match /suspensions/{suspensionId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(suspensionId) &&
+            isValidPermitSuspension(incoming(), orgId, permitId, suspensionId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            incoming().suspendedByUid == request.auth.uid &&
+            incoming().suspendedAt == request.time &&
+            incoming().resumed == false &&
+            incoming().createdAt == request.time;
+          allow update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(suspensionId) &&
+            isValidPermitSuspension(incoming(), orgId, permitId, suspensionId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            existing().resumed == false &&
+            incoming().resumed == true &&
+            incoming().resumedByUid == request.auth.uid &&
+            incoming().resumedAt == request.time &&
+            incoming().createdAt == existing().createdAt &&
+            (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer'));
+          allow delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/closure/{closureId} ----------
+        match /closure/{closureId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create, update: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            isValidPermitClosure(incoming(), orgId, permitId, closureId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data) &&
+            get(permitPath(orgId, permitId)).data.status in ['active', 'suspended', 'expired'] &&
+            (isOrgManager(orgId) || hasPtwRole(orgId, 'permit_issuer') || hasPtwRole(orgId, 'area_authority') || hasPtwRole(orgId, 'hse_officer'));
+          allow delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/attachments/{attachmentId} ----------
+        match /attachments/{attachmentId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(attachmentId) &&
+            isValidPermitAttachment(incoming(), orgId, permitId, attachmentId) &&
+            canWritePermitSubdoc(orgId, get(permitPath(orgId, permitId)).data);
+          allow update, delete: if false;
+        }
+
+        // ---------- /permits/{permitId}/auditLogs/{logId} ----------
+        match /auditLogs/{logId} {
+          allow get, list: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) &&
+            canReadPermitData(orgId, get(permitPath(orgId, permitId)).data);
+          allow create: if isAuthorizedForOrg(orgId) && isValidId(orgId) && isValidId(permitId) && isValidId(logId) &&
+            isValidPermitAuditLog(incoming(), orgId, permitId, logId) &&
+            existsAfter(permitPath(orgId, permitId)) &&
+            canWritePermitSubdoc(orgId, getAfter(permitPath(orgId, permitId)).data);
+          allow update, delete: if false;
+        }
+      }
+    }
+  }
+}
